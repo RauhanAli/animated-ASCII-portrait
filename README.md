@@ -15,7 +15,7 @@ Follow [@aiwithaarzoo](https://www.instagram.com/aiwithaarzoo/) on Instagram for
 1. Download this repo (**Code → Download ZIP**, then unzip) or `git clone` it.
 2. Double-click **`index.html`** to open it in Chrome, Edge, Firefox or Safari.
 3. Click **Choose a photo** (or drop a photo onto the page).
-4. Press **`C`**, then click **the eye on the left of the screen**, **the eye on the right**, and
+4. Set-up starts by itself: click **the eye on the left of the screen**, **the eye on the right**, and
    **the bottom of the chin**. Blinking and eye-tracking switch on.
 
 That's the whole portrait, live in your browser. Read on to make it permanent and fine-tune it.
@@ -53,6 +53,8 @@ Press **`D`** to see every setting drawn as green shapes over your photo.
 | `body` | Dark clothing areas, so they breathe instead of blowing like hair | `[[[0.05,0.88],[0.2,0.87],[0.25,1],[0.05,1]]]` |
 | `hand` | Outline of a visible hand (polygon) | `[[0.23,0.55],[0.28,0.45],…]` |
 | `fingers` | Each finger as a line from knuckle to fingertip | `[[[0.23,0.55],[0.26,0.49],[0.29,0.46]], …]` |
+| `crop` | Optional: show only this part of the photo | `{ x: 0.2, y: 0.3, w: 0.5, h: 0.6 }` |
+| `dimBackground` | A busy background (a café, a street) is softened a little so the person stands out. `true` = much darker, `false` = off | `false` |
 
 To find coordinates for `body`, `hand` and `fingers`: open your photo in any image viewer that
 shows the cursor position, and divide by the photo's width/height. Or guess, press `D`, adjust.
@@ -62,8 +64,9 @@ In `animated-ascii.js` you can also change:
 
 | Constant | Default | Effect |
 |---|---|---|
-| `CHAR_SIZE` | `9.5` | Character height in px. Lower = more detail, higher = chunkier |
+| `CHAR_SIZE` | `7` | Largest character height in px. The size is picked automatically (down to 4.5px) from the photo, window and face; `+` / `-` set it by hand, `0` goes back to automatic |
 | `RAMP` | `" .:-~=+*?!7%8@0"` | Characters from lightest to densest |
+| `FILL_WIDTH` | `true` | A tall (portrait) photo on a wide screen fills the width, centred on the eyes; some of its top and bottom go off-screen |
 | `REVEAL_SECONDS` | `3.4` | Length of the opening reveal |
 
 ## Tips for the best result
@@ -81,6 +84,9 @@ In `animated-ascii.js` you can also change:
 | Move the mouse | Gentle ripples and a soft spotlight follow the cursor; the eyes follow you |
 | Click / tap | A ripple spreads through the portrait |
 | `C` | Set-up: click eyes and chin |
+| `F` | Face lens on/off (on by default): a small face is enlarged to headshot size, the whole photo stays in view |
+| `+` / `-` | More / less detail (smaller / bigger characters) |
+| `0` | Automatic detail again (small faces get smaller characters automatically) |
 | `D` | Show the photo and all settings as green shapes |
 | `T` | Switch between dark (colour on black) and paper (colour ink on white) |
 | `S` | Save the current frame as a PNG |
@@ -103,6 +109,19 @@ In `animated-ascii.js` you can also change:
 
 ## Share your portrait
 
+**One file per person (easiest):** make a single HTML file with the photo inside, so the other
+person just opens it. No picker, no set-up.
+
+```bash
+node tools/embed-photo.js sara.jpg        # 1. bake the photo in
+# 2. open index.html, press C, click eyes + chin, paste the result into my-portrait.js
+node tools/make-share.js sara             # 3. creates share/sara.html
+```
+
+Send `share/sara.html` directly (WhatsApp, email, Drive), or drag it onto a static host such as
+[Netlify Drop](https://app.netlify.com/drop) to get a link. The `share/` folder is git-ignored.
+
+
 - **Privately:** zip the folder (including `my-portrait.js`) and send it. The receiver just
   double-clicks `index.html`.
 - **As a public web page (GitHub Pages):** only if you're happy for your photo to be public,
@@ -119,6 +138,7 @@ In `animated-ascii.js` you can also change:
 | `portrait.js` | Default settings, no photo (safe to commit) |
 | `my-portrait.js` | *Created by you*: your photo + settings (git-ignored) |
 | `tools/embed-photo.js` | Bakes a photo into `my-portrait.js` |
+| `tools/make-share.js` | Packs everything into one shareable `share/<name>.html` |
 
 ## How it works
 

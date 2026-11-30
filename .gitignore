@@ -1,0 +1,8 @@
+# Photos of people: never commit by accident
+my-portrait.js
+share/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic

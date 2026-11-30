@@ -18,14 +18,28 @@
   const SCRAMBLE = "!<>-_\\/[]{}=+*^?#%@$&01";
   const FONT = "'Courier New', ui-monospace, Menlo, monospace";
   const CHAR_ASPECT = 0.6;             // monospace glyph width ÷ height
-  const CHAR_SIZE = 9.5;               // character height in px: smaller = more detail
+  const CHAR_SIZE = 7;                 // character height in px: smaller = more detail (+ / - keys)
+  const MAX_CELLS = 90000;             // detail budget, keeps the animation smooth
+  const FACE_TARGET = 0.2;             // face lens: eyes-to-chin as a share of the picture height
+  const MAX_LENS = 2.6;                // ...but never enlarge the face more than this
+  const FILL_WIDTH = true;             // tall photo on a wide screen: fill the width (trims top/bottom)
+  const AUTO_CELLS = 45000;            // characters per photo when the size is automatic
+  const FACE_COLS = 48;                // a small face gets at least this many characters across
+  const MIN_CHAR_SIZE = 4.5;           // ...but characters never get smaller than this (px)
+  const BUSY = 0.05;                   // how busy a background must be before it is softened
+  const BG_KEEP = 0.75;                // a busy background keeps this much of its brightness
   const REVEAL_SECONDS = 3.4;
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const canvas = document.getElementById("portrait");
   const ctx = canvas.getContext("2d");
 
-  let settings = window.PORTRAIT_SETTINGS || {};
+  let settings = window.PORTRAIT_SETTINGS || {};   // positions as fractions of the whole photo
+  let cfg = settings;                               // the same, as fractions of the part shown
+  let view = { x: 0, y: 0, w: 1, h: 1 };            // part of the photo shown (face focus / crop)
+  let source = null;                                // that part of the photo, as a canvas
+  let charSize = +localStorage.getItem("ascii-char-size") || CHAR_SIZE;
+  let focusFace = localStorage.getItem("ascii-focus-face") !== "off";   // the face lens (F key)
   let theme = localStorage.getItem("ascii-theme") || "dark"; // "dark" | "paper"
   let image = null;
   let cells = [];        // every visible character of the portrait
@@ -67,6 +81,115 @@
     return inside;
   };
 
+  // ---------- Face focus: a gentle lens on the face ----------
+  // Photos where the face is small (a café, a street) are shown WHOLE, but bent through a soft
+  // lens: the face is enlarged evenly (no stretching) to about the size it has in a headshot,
+  // and the surroundings are squeezed a little so nothing is cut off. Headshots are left alone.
+  // Each axis gets its own 1-D mapping, so straight lines in the background stay straight.
+  const NO_LENS = { fwd: (s) => s, inv: (u) => u, slope: () => 1 };
+  let lensX = NO_LENS, lensY = NO_LENS;
+
+  // One axis: photo fraction s → screen fraction u, with slope `target` at the face (f).
+  function axisLens(f, sigma, M) {
+    const N = 2048, F = new Float32Array(N + 1);
+    let acc = 0;
+    for (let i = 1; i <= N; i++) {
+      const s = (i - 0.5) / N;
+      acc += 1 + (M - 1) * Math.exp(-(((s - f) / sigma) ** 2));
+      F[i] = acc;
+    }
+    for (let i = 1; i <= N; i++) F[i] /= acc;
+    const fwd = (s) => { const x = clamp(s, 0, 1) * N, i = Math.min(N - 1, x | 0); return F[i] + (F[i + 1] - F[i]) * (x - i); };
+    const slope = (s) => { const i = clamp((s * N) | 0, 0, N - 1); return (F[i + 1] - F[i]) * N; };
+    const inv = (u) => {
+      let lo = 0, hi = N;
+      while (hi - lo > 1) { const m = (lo + hi) >> 1; if (F[m] <= u) lo = m; else hi = m; }
+      return (lo + (u - F[lo]) / ((F[hi] - F[lo]) || 1)) / N;
+    };
+    return { fwd, inv, slope };
+  }
+  // Find the lens strength that gives the face exactly `target` times its size.
+  function fitLens(f, sigma, target) {
+    let lo = 1, hi = 60;
+    for (let k = 0; k < 30; k++) {
+      const m = (lo + hi) / 2;
+      if (axisLens(f, sigma, m).slope(f) < target) lo = m; else hi = m;
+    }
+    return axisLens(f, sigma, hi);
+  }
+  function makeLens(c, pw, ph) {
+    lensX = lensY = NO_LENS;
+    const f = c.face, eyesSet = c.eyes || [];
+    if (!focusFace || !f || !eyesSet.length) return;
+    const eyeY = eyesSet.reduce((s, e) => s + e.y, 0) / eyesSet.length;
+    const D = Math.max(f.h / 0.83, 0.005);                       // eyes → chin (see calibClick)
+    let target = Math.min(FACE_TARGET / D, MAX_LENS);
+    if (target < 1.1) return;                                     // already a headshot
+    const cx = clamp(f.x, 0.05, 0.95), cy = clamp(eyeY + D * 0.25, 0.05, 0.95);
+    const sigPx = D * ph * 1.5;                                   // size of the lens, in pixels
+    const sx = Math.min(sigPx / pw, 0.2), sy = Math.min(sigPx / ph, 0.2);
+    // Same magnification on both axes so the face keeps its shape.
+    target = Math.min(target, 0.9 * axisLens(cx, sx, 60).slope(cx), 0.9 * axisLens(cy, sy, 60).slope(cy));
+    if (target < 1.1) return;
+    lensX = fitLens(cx, sx, target);
+    lensY = fitLens(cy, sy, target);
+  }
+
+  // A tall (portrait) photo on a wide screen would leave empty sides. Instead, fill the width: show the
+  // photo's full width and a band of its height around the face (top and bottom go off-screen).
+  // While setting up (C) the whole photo is shown, so the eyes and chin are always clickable.
+  function fillView(W, H) {
+    const full = { x: 0, y: 0, w: 1, h: 1 };
+    const screen = W / H, photo = image.width / image.height;
+    // Only tall (portrait) photos: square and landscape photos already look right as they are.
+    if (!FILL_WIDTH || screen <= 1 || photo > 0.8 || (calib && !calib.done)) return full;
+    const h = photo / screen;                                 // share of the photo's height that fits
+    const eyesSet = settings.eyes || [];
+    const eyeY = eyesSet.length ? eyesSet.reduce((s, e) => s + e.y, 0) / eyesSet.length
+                                : (settings.face ? settings.face.y : 0.4);
+    return { x: 0, y: clamp(eyeY - h * 0.4, 0, 1 - h), w: 1, h };   // eyes a little above the middle
+  }
+
+  // Photo fractions → fractions of the part shown (crop), then through the lens.
+  function localSettings(v) {
+    const crop = ([x, y]) => [(x - v.x) / v.w, (y - v.y) / v.h];
+    const cropBox = (b) => b && { x: (b.x - v.x) / v.w, y: (b.y - v.y) / v.h, w: b.w / v.w, h: b.h / v.h };
+    const cropped = { eyes: (settings.eyes || []).map(cropBox), face: cropBox(settings.face) };
+    makeLens(cropped, v.w * image.width, v.h * image.height);
+    const pt = (p) => { const [x, y] = crop(p); return [lensX.fwd(x), lensY.fwd(y)]; };
+    const box = (b) => b && { x: lensX.fwd(b.x), y: lensY.fwd(b.y), w: b.w * lensX.slope(b.x), h: b.h * lensY.slope(b.y) };
+    return Object.assign({}, settings, {
+      eyes: cropped.eyes.map(box),
+      face: box(cropped.face),
+      body: (settings.body || []).map((poly) => poly.map(pt)),
+      hand: (settings.hand || []).map(pt),
+      fingers: (settings.fingers || []).map((line) => line.map(pt)),
+    });
+  }
+  // Screen fraction → photo fraction (the way back, for set-up clicks).
+  const toPhoto = (u, v) => [view.x + lensX.inv(clamp(u, 0, 1)) * view.w, view.y + lensY.inv(clamp(v, 0, 1)) * view.h];
+
+  // Shrink an image in halves before the final step: every photo pixel counts toward its
+  // character, so fine features stay crisp instead of aliasing or smearing.
+  function shrink(img, w, h) {
+    let cur = img, cw = img.width, ch = img.height;
+    while (cw / 2 >= w * 1.5 && ch / 2 >= h * 1.5) {
+      const nw = Math.round(cw / 2), nh = Math.round(ch / 2);
+      const c = document.createElement("canvas");
+      c.width = nw; c.height = nh;
+      const x = c.getContext("2d");
+      x.imageSmoothingQuality = "high";
+      x.drawImage(cur, 0, 0, cw, ch, 0, 0, nw, nh);
+      cur = c; cw = nw; ch = nh;
+    }
+    const out = document.createElement("canvas");
+    out.width = w; out.height = h;
+    const o = out.getContext("2d", { willReadFrequently: true });
+    o.imageSmoothingQuality = "high";
+    o.drawImage(cur, 0, 0, cw, ch, 0, 0, w, h);
+    return o;
+  }
+
   // ---------- Layout: the portrait framed inside the window ----------
   function build() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -77,33 +200,66 @@
     stage = { x: 0, y: 0, w: W, h: H };
     if (!image) return;
 
-    // The scene fills the whole window: no bars or frame, the backdrop runs edge to edge.
-    stage = { x: 0, y: 0, w: W, h: H };
+    // The part of the photo to show, bent through the face lens.
+    view = settings.crop || fillView(W, H);
+    cfg = localSettings(view);
+    const cw = view.w * image.width, ch = view.h * image.height;
+    const fit = Math.min(1, 1600 / Math.max(cw, ch));   // huge phone photos: no need for every pixel
+    const sw = Math.max(1, Math.round(cw * fit)), sh = Math.max(1, Math.round(ch * fit));
+    source = document.createElement("canvas");
+    source.width = sw; source.height = sh;
+    const sctx = source.getContext("2d", { willReadFrequently: true });
+    sctx.imageSmoothingQuality = "high";
+    sctx.drawImage(image, view.x * image.width, view.y * image.height, cw, ch, 0, 0, sw, sh);
+    if (lensX !== NO_LENS) {
+      const src = new Uint32Array(sctx.getImageData(0, 0, sw, sh).data.buffer);
+      const outImg = sctx.createImageData(sw, sh), out = new Uint32Array(outImg.data.buffer);
+      const xs = new Int32Array(sw), ys = new Int32Array(sh);
+      for (let x = 0; x < sw; x++) xs[x] = clamp(Math.floor(lensX.inv((x + 0.5) / sw) * sw), 0, sw - 1);
+      for (let y = 0; y < sh; y++) ys[y] = clamp(Math.floor(lensY.inv((y + 0.5) / sh) * sh), 0, sh - 1) * sw;
+      for (let y = 0, i = 0; y < sh; y++) { const row = ys[y]; for (let x = 0; x < sw; x++) out[i++] = src[row + xs[x]]; }
+      sctx.putImageData(outImg, 0, 0);
+    }
 
     // Portrait fills the frame height and runs off the bottom edge, like a film close-up.
-    const imgAspect = image.width / image.height;
+    const imgAspect = sw / sh;
     const portraitH = W >= H ? stage.h * (imgAspect > 1 ? 1.0 : 1.1) : Math.min(stage.h * 0.9, (stage.w * 0.96) / imgAspect);
-    rows = clamp(Math.round(portraitH / CHAR_SIZE), 40, 130);   // chunky but detailed characters
+    // A small face in the photo gets few characters. Unless you picked a size with + / -,
+    // use smaller characters across the WHOLE picture (nothing cropped or dimmed) so the
+    // face is at least FACE_COLS characters wide.
+    // Also, for every photo: use as many characters as still animate smoothly (AUTO_CELLS),
+    // so even a photo without eye positions gets fine detail.
+    let size = charSize;
+    if (!localStorage.getItem("ascii-char-size")) {
+      size = clamp(portraitH * Math.sqrt(imgAspect / (CHAR_ASPECT * AUTO_CELLS)), MIN_CHAR_SIZE, charSize);
+      if (cfg.face && (cfg.eyes || []).length) {
+        const facePx = cfg.face.w * 2.3 * portraitH * imgAspect;   // face width on screen
+        size = clamp(facePx / (CHAR_ASPECT * FACE_COLS), MIN_CHAR_SIZE, size);
+      }
+    }
+    rows = clamp(Math.round(portraitH / size), 40, 260);
     cols = Math.round((rows * imgAspect) / CHAR_ASPECT);
+    if (rows * cols > MAX_CELLS) {   // too many characters to animate smoothly: use fewer
+      const k = Math.sqrt(MAX_CELLS / (rows * cols));
+      rows = Math.round(rows * k); cols = Math.round(cols * k);
+    }
     cellH = portraitH / rows; cellW = cellH * CHAR_ASPECT;
     offsetX = stage.x + (stage.w - cols * cellW) / 2;
     offsetY = W >= H ? stage.y + stage.h * 0.04 : stage.y + (stage.h - rows * cellH) / 2;
     mouseRadius = Math.max(100, stage.h * 0.16);
 
     // Shrink the photo to one pixel per character and read the pixels.
-    const off = document.createElement("canvas");
-    off.width = cols; off.height = rows;
-    const octx = off.getContext("2d", { willReadFrequently: true });
-    octx.imageSmoothingQuality = "high";
-    octx.drawImage(image, 0, 0, cols, rows);
+    const octx = shrink(source, cols, rows);
     const px = octx.getImageData(0, 0, cols, rows).data;
     const lumAt = (c, r) => {
       const j = (clamp(r, 0, rows - 1) * cols + clamp(c, 0, cols - 1)) * 4;
       return (0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2]) / 255;
     };
-    const localMean = (c, r) => {
+    // Average brightness around a cell. A small window (inside the face) brings out fine
+    // features like eyes, brows, nose and lips; a wide one suits hair and clothes.
+    const localMean = (c, r, rx = 4, ry = 2) => {
       let sum = 0, n = 0;
-      for (let y = r - 2; y <= r + 2; y++) for (let x = c - 4; x <= c + 4; x++) { sum += lumAt(x, y); n++; }
+      for (let y = r - ry; y <= r + ry; y++) for (let x = c - rx; x <= c + rx; x++) { sum += lumAt(x, y); n++; }
       return sum / n;
     };
 
@@ -127,8 +283,8 @@
     }
     const bgAt = (c, r) => c < 0 || r < 0 || c >= cols || r >= rows ? r < rows : bgMask[r * cols + c];
 
-    const hand = settings.hand && settings.hand.length > 2 ? settings.hand : null;
-    const fingers = (settings.fingers || []).map((line) => line.map(([x, y]) => [x * cols, y * rows]));
+    const hand = cfg.hand && cfg.hand.length > 2 ? cfg.hand : null;
+    const fingers = (cfg.fingers || []).map((line) => line.map(([x, y]) => [x * cols, y * rows]));
     // Distance from cell (c, r) to a finger line, plus position along it (0..1).
     const distToLine = (c, r, pts) => {
       let best = 1e9, bestU = 0, total = 0, run = 0;
@@ -144,7 +300,7 @@
       return [best, bestU];
     };
 
-    const face = settings.face || { x: 0.5, y: 0.35, w: 0.22, h: 0.28 };
+    const face = cfg.face || { x: 0.5, y: 0.35, w: 0.22, h: 0.28 };
     const fcx = face.x * cols, fcy = face.y * rows;
     cells = []; grid = Array.from({ length: rows }, () => new Array(cols).fill(null));
 
@@ -155,15 +311,16 @@
         if (bgAt(c, r) || bgAt(c - 1, r) || bgAt(c + 1, r) || bgAt(c, r - 1) || bgAt(c, r + 1)) continue;
         const R = px[i], G = px[i + 1], B = px[i + 2];
         // Brightness, with local contrast boosted so hair strands and features pop.
-        const base = lumAt(c, r);
-        const detail = base - localMean(c, r);
-        const inHand = hand && pointInPoly(c / cols, r / rows, hand);
-        const lum = clamp(base + detail * 1.6, 0, 1);
-
-        const cell = { c, r, R, G, B, lum };
         // Face oval distance (1 = on the edge). Hair = darker cells outside the face.
         const fd = Math.hypot((c - fcx) / (face.w * cols), (r - fcy) / (face.h * rows));
-        const onBody = (settings.body || []).some((poly) => pointInPoly(c / cols, r / rows, poly));
+        const inFace = smooth(1.6, 1.1, fd);   // 1 inside the face, fading to 0 around it
+        const base = lumAt(c, r);
+        const detail = base - (inFace > 0 ? localMean(c, r, 2, 1) * inFace + localMean(c, r) * (1 - inFace) : localMean(c, r));
+        const inHand = hand && pointInPoly(c / cols, r / rows, hand);
+        const lum = clamp(base + detail * (1.6 + 0.6 * inFace), 0, 1);
+
+        const cell = { c, r, R, G, B, lum, detail };
+        const onBody = (cfg.body || []).some((poly) => pointInPoly(c / cols, r / rows, poly));
         cell.hair = fd > 1 && lum < 0.33 && !onBody ? clamp((fd - 1) * 1.4, 0, 1) * smooth(fcy - face.h * rows, rows * 0.7, r) : 0;
         cell.body = r / rows;   // 0 at the top → 1 at the bottom (used for breathing)
         // Reveal from the face outwards, with a little randomness.
@@ -210,8 +367,33 @@
       if (grid[gr] && grid[gr][gc]) bg.skip[r * bg.cols + c] = 1;
     }
 
+    // The person: a head oval plus a shoulders oval, sized from the eyes and chin.
+    // In a busy photo (a café, a street) the background is softened a little so the person
+    // stands out, but the whole scene stays visible. Plain backdrops (a headshot) are left alone.
+    // settings.dimBackground: true = strong (background nearly dark), false = off.
+    let tonesFrom = null;
+    const eyeList = cfg.eyes || [];
+    if (cfg.face && eyeList.length) {
+      const eyeR = (eyeList.reduce((s, e) => s + e.y, 0) / eyeList.length) * rows;
+      const ew = Math.max(face.w * cols, 2);                 // eye to eye, in cells
+      const D = Math.max((face.h / 0.83) * rows, 2);         // eyes to chin, in rows
+      for (const k of cells) {
+        const head = Math.hypot((k.c - fcx) / (ew * 1.35), (k.r - eyeR + D * 0.1) / (D * 1.55));
+        const body = Math.hypot((k.c - fcx) / (ew * 3.4), (k.r - eyeR - D * 3.2) / (D * 2.4));
+        k.subject = Math.max(smooth(1.3, 0.95, head), smooth(1.25, 0.9, body));
+      }
+      const around = cells.filter((k) => k.subject < 0.05);
+      const busy = around.length ? around.reduce((s, k) => s + Math.abs(k.detail), 0) / around.length : 0;
+      if (busy > BUSY && settings.dimBackground !== false) {
+        const keep = settings.dimBackground === true ? 0.14 : BG_KEEP;   // background brightness
+        for (const k of cells) k.dim = keep + (1 - keep) * k.subject;
+        // Tones are then stretched over the person only, so the face uses the full range.
+        tonesFrom = cells.filter((k) => k.subject > 0.5);
+      }
+    }
+
     // Stretch the tones so the darkest 3% and brightest 3% use the full ramp.
-    const sorted = cells.map((k) => k.lum).sort((a, b) => a - b);
+    const sorted = (tonesFrom && tonesFrom.length > 50 ? tonesFrom : cells).map((k) => k.lum).sort((a, b) => a - b);
     const lo = sorted[Math.floor(sorted.length * 0.03)] || 0, hi = sorted[Math.floor(sorted.length * 0.97)] || 1;
     for (const k of cells) if (!k.hand) k.lum = clamp((k.lum - lo) / (hi - lo || 1), 0, 1);
 
@@ -237,7 +419,7 @@
     }
     for (const k of cells) {
       const f = smooth(0, FEATHER, dist[k.r * cols + k.c]);
-      k.fade = f;
+      k.fade = f * (k.dim ?? 1);
       if (k.hair) {
         const loose = f < 0.9;
         const active = hash(k.strand, 4) > 0.75 || (loose && hash(k.strand, 5) > 0.4);
@@ -259,7 +441,8 @@
     const hi = document.createElement("canvas");
     hi.width = w; hi.height = h;
     const hctx = hi.getContext("2d", { willReadFrequently: true });
-    hctx.drawImage(image, 0, 0, w, h);
+    hctx.imageSmoothingQuality = "high";
+    hctx.drawImage(source, 0, 0, w, h);
     const d = hctx.getImageData(0, 0, w, h).data;
     const dark = new Uint8Array(w * h);
     for (let i = 0; i < w * h; i++) {
@@ -267,7 +450,7 @@
       if (d[j + 3] < 128) continue;
       if ((0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2]) / 255 < 0.8) dark[i] = 1;
     }
-    const face = settings.face || { x: 0.5 };
+    const face = cfg.face || { x: 0.5 };
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         if (grid[r][c]) continue;   // already a normal character
@@ -349,7 +532,7 @@
 
   // Collect the cells inside each eye so we can blink and move the pupils.
   function buildEyes() {
-    eyes = (settings.eyes || []).map((e) => {
+    eyes = (cfg.eyes || []).map((e) => {
       const cx = e.x * cols, cy = e.y * rows, rx = (e.w * cols) / 2, ry = Math.max((e.h * rows) / 2, 1.5);
       const list = [];
       for (let r = Math.floor(cy - ry); r <= Math.ceil(cy + ry); r++) {
@@ -402,7 +585,7 @@
 
     // Camera: starts close on the eyes and pulls back during the reveal,
     // then keeps a slow drift and gentle push-in.
-    const face = settings.face || { x: 0.5, y: 0.35 };
+    const face = cfg.face || { x: 0.5, y: 0.35 };
     const eyeY = eyes.length ? eyes[0].cy / rows : face.y;
     const intro = easeOut(t / (REVEAL_SECONDS + 1.6));
     const fx = offsetX + face.x * cols * cellW;
@@ -438,13 +621,13 @@
     const targetY = wanderY + (clamp((my - eyeMidY) / 300, -1, 1) - wanderY) * pres;
     gaze.x += (targetX - gaze.x) * 0.08; gaze.y += (targetY - gaze.y) * 0.08;
     const blink = blinkAmount(t);
-    const wind = settings.wind || { x: 1, y: 0 };
+    const wind = cfg.wind || { x: 1, y: 0 };
     const chestX = offsetX + cols * cellW * 0.5;
 
     for (let i = ripples.length - 1; i >= 0; i--) if (t - ripples[i].t > 2.5) ripples.splice(i, 1);
     const rippleWorld = ripples.map((rp) => { const [x, y] = toWorld(rp.x, rp.y); return { x, y, age: t - rp.t }; });
 
-    ctx.font = `bold ${cellH * 1.1}px ${FONT}`;
+    ctx.font = `bold ${cellH * 1.04}px ${FONT}`;
     ctx.textBaseline = "top";
     let lastStyle = "";
     const glowing = [];   // characters to re-draw with a light overlay
@@ -549,22 +732,22 @@
 
     if (debug) {   // press D to check eye/face positions against the photo
       ctx.globalAlpha = 0.4;
-      ctx.drawImage(image, offsetX, offsetY, cols * cellW, rows * cellH);
+      ctx.drawImage(source, offsetX, offsetY, cols * cellW, rows * cellH);
       ctx.globalAlpha = 1;
       ctx.strokeStyle = "lime"; ctx.lineWidth = 1;
-      const f = settings.face || {};
+      const f = cfg.face || {};
       ctx.beginPath();
       ctx.ellipse(offsetX + f.x * cols * cellW, offsetY + f.y * rows * cellH, f.w * cols * cellW, f.h * rows * cellH, 0, 0, 6.29);
       for (const e of eyes) { ctx.moveTo(offsetX + (e.cx + e.rx) * cellW, offsetY + e.cy * cellH); ctx.ellipse(offsetX + e.cx * cellW, offsetY + e.cy * cellH, e.rx * cellW, e.ry * cellH, 0, 0, 6.29); }
-      for (const poly of settings.body || []) {
+      for (const poly of cfg.body || []) {
         poly.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
         ctx.closePath();
       }
-      for (const line of settings.fingers || []) {
+      for (const line of cfg.fingers || []) {
         line.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
       }
-      if (settings.hand) {
-        settings.hand.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
+      if (cfg.hand && cfg.hand.length) {
+        cfg.hand.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
         ctx.closePath();
       }
       ctx.stroke();
@@ -601,8 +784,12 @@
       }
     }
     ctx.globalAlpha = 1;
+    drawDust(t, dark);
+  }
 
-    // Floating dust motes.
+  // Floating dust motes.
+  function drawDust(t, dark) {
+    const S = stage;
     ctx.fillStyle = dark ? "rgba(255,255,255,0.35)" : "rgba(0,0,0,0.2)";
     for (const d of dust) {
       const x = S.x + ((d.x + t * 0.004 * d.s) % 1) * S.w;
@@ -621,8 +808,8 @@
     bctx.drawImage(canvas, 0, 0, bloom.width, bloom.height);
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = 0.6;
-    ctx.filter = "blur(5px)";
+    ctx.globalAlpha = 0.3;   // a gentle glow: stronger values smear the face
+    ctx.filter = "blur(3px)";
     ctx.drawImage(bloom, 0, 0, W, H);
     ctx.restore();
   }
@@ -651,13 +838,14 @@
   }
 
   // ---------- Loading photos ----------
-  function load(src, newSettings) {
+  function load(src, newSettings, onReady) {
     const img = new Image();
     img.onload = () => {
       image = img;
       if (newSettings) settings = newSettings;
       startTime = performance.now();
       build();
+      if (onReady) onReady();
     };
     img.src = src;
   }
@@ -674,10 +862,13 @@
     reader.onload = () => {
       // A new photo: keep the wind/clothing defaults, but eyes and hand are unknown until set up.
       const base = window.PORTRAIT_SETTINGS || {};
-      load(reader.result, { face: base.face || { x: 0.5, y: 0.42, w: 0.18, h: 0.28 }, wind: base.wind });
+      // Go straight into the 3-click set-up: knowing where the face is switches on the sharper
+      // face, blinking, eye-tracking and the softer background. Esc skips it.
+      load(reader.result, { face: base.face || { x: 0.5, y: 0.42, w: 0.18, h: 0.28 }, wind: base.wind }, () => {
+        startCalib();
+        showToast(`For the sharpest face, click ${CALIB_STEPS[0]} (1/3). <i>Esc to skip.</i>`);
+      });
       if (welcome) welcome.hidden = true;
-      showToast("Photo loaded. Press <b>C</b> and click your eyes and chin to switch on blinking and eye-tracking.");
-      setTimeout(() => { if (!calib) showToast(""); }, 8000);
     };
     reader.readAsDataURL(file);
   }
@@ -694,12 +885,14 @@
   function startCalib() {
     if (!image) return;
     calib = { pts: [] };
+    build();                                 // show the whole photo while setting up
     startTime = performance.now() - 60000;   // skip the intro so the camera stands still
     showToast(`Set-up 1/3: click ${CALIB_STEPS[0]}. <i>(Esc to cancel)</i>`);
   }
   function calibClick(x, y) {
     // The camera is still during set-up, so screen → photo is a simple mapping.
-    calib.pts.push([(x - offsetX) / (cols * cellW), (y - offsetY) / (rows * cellH)]);
+    // Screen → fraction of the part shown → fraction of the whole photo.
+    calib.pts.push(toPhoto((x - offsetX) / (cols * cellW), (y - offsetY) / (rows * cellH)));
     const n = calib.pts.length;
     if (n < 3) { showToast(`Set-up ${n + 1}/3: click ${CALIB_STEPS[n]}.`); return; }
     const [[lx, ly], [rx, ry], [, chinY]] = calib.pts;
@@ -749,7 +942,24 @@
     if (k === "r") startTime = performance.now();
     if (k === "d") debug = !debug;
     if (k === "c") startCalib();
-    if (k === "escape" && calib) { calib = null; showToast(""); }
+    if (k === "f") {   // face focus on/off
+      focusFace = !focusFace; localStorage.setItem("ascii-focus-face", focusFace ? "on" : "off");
+      build();
+      showToast(`Face lens ${focusFace ? "on: a small face is enlarged, the whole photo stays in view" : "off: the photo as it is"}.`);
+      setTimeout(() => showToast(""), 2500);
+    }
+    if (k === "0") {   // back to automatic character size
+      localStorage.removeItem("ascii-char-size"); charSize = CHAR_SIZE; build();
+      showToast(`Automatic character size (${rows} rows).`); setTimeout(() => showToast(""), 2500);
+    }
+    if (k === "+" || k === "=" || k === "-" || k === "_") {   // more / less detail
+      charSize = clamp(charSize + (k === "-" || k === "_" ? 1 : -1), 4, 14);
+      localStorage.setItem("ascii-char-size", charSize);
+      build();
+      showToast(`Character size ${charSize}px (${rows} rows). Smaller = sharper, but slower.`);
+      setTimeout(() => showToast(""), 2500);
+    }
+    if (k === "escape" && calib) { const wasSetUp = !calib.done; calib = null; showToast(""); if (wasSetUp) build(); }
   });
   let resizeTimer;
   window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(build, 150); });
